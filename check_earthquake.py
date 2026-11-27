@@ -61,22 +61,46 @@ def fetch_recent_earthquakes_with_retry(max_attempts=3, wait_seconds=3):
     raise last_error
 
 
-def load_last_notified_time():
+def load_state():
+    """
+    状態ファイルの形式:
+    {
+      "notified": {
+        "2026/11/27 13:40:00": {"location_sent": true},
+        ...
+      }
+    }
+    """
     if not os.path.exists(STATE_FILE):
         print("状態ファイルがありません（初回起動時は正常です）")
-        return None
+        return {"notified": {}}
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return parse_jst(data["last_notified_time"])
+        if "notified" not in data:
+            data["notified"] = {}
+        return data
     except Exception as e:
         print("状態の読み込みに失敗:", e)
-        return None
+        return {"notified": {}}
 
 
-def save_last_notified_time(time_str: str):
+def save_state(state: dict):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"last_notified_time": time_str}, f, ensure_ascii=False)
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def prune_old_entries(state: dict, now: datetime):
+    notified = state.get("notified", {})
+    kept = {}
+    for time_str, info in notified.items():
+        try:
+            occurred_at = parse_jst(time_str)
+        except ValueError:
+            continue
+        if (now - occurred_at).total_seconds() <= MAX_LOOKBACK_SECONDS:
+            kept[time_str] = info
+    state["notified"] = kept
 
 
 def scale_to_label(scale: int) -> str:
@@ -99,11 +123,9 @@ def main():
         print("地震情報の取得に最終的に失敗:", e)
         sys.exit(1)
 
-    last_notified = load_last_notified_time()
+    state = load_state()
     now = datetime.now(JST)
 
-    # 同じ発生時刻の地震について、震度情報と震源地情報が別々のレコードで
-    # 届くことがあるため、発生時刻ごとにグループ化して情報を合成する
     groups = {}
     for quake in quakes:
         eq = quake.get("earthquake", {})
@@ -118,44 +140,50 @@ def main():
         if place and not groups[time_str]["place"]:
             groups[time_str]["place"] = place
 
-    candidates = []
-    for time_str, info in groups.items():
+    sent_count = 0
+
+    for time_str, info in sorted(groups.items(), key=lambda kv: kv[0]):
         if info["max_scale"] < THRESHOLD_SCALE:
             continue
         try:
             occurred_at = parse_jst(time_str)
         except ValueError:
             continue
-
-        if last_notified is not None and occurred_at <= last_notified:
-            continue
         if (now - occurred_at).total_seconds() > MAX_LOOKBACK_SECONDS:
             continue
 
-        candidates.append((occurred_at, time_str, info))
-
-    candidates.sort(key=lambda c: c[0])
-
-    notified = 0
-    latest_time_str = None
-    for occurred_at, time_str, info in candidates:
-        place = info["place"] or "震源地情報を確認中"
+        place = info["place"]
         scale_label = scale_to_label(info["max_scale"])
-        message = (
-            "🚨地震発生🚨\n"
-            f"震源地: {place}\n"
-            f"最大震度: {scale_label}\n"
-            f"発生時刻: {time_str}\n\n"
-            "各自、安否をこのグループに報告してください。"
-        )
-        if send_line_message(message):
-            notified += 1
-            latest_time_str = time_str
+        already = state["notified"].get(time_str)
 
-    if latest_time_str:
-        save_last_notified_time(latest_time_str)
+        if already is None:
+            place_text = place or "震源地情報を確認中"
+            message = (
+                "🚨地震発生🚨\n"
+                f"震源地: {place_text}\n"
+                f"最大震度: {scale_label}\n"
+                f"発生時刻: {time_str}\n\n"
+                "各自、安否をこのグループに報告してください。"
+            )
+            if send_line_message(message):
+                state["notified"][time_str] = {"location_sent": bool(place)}
+                sent_count += 1
 
-    print(f"checked. notified={notified}")
+        elif not already.get("location_sent") and place:
+            message = (
+                "📍震源地が判明しました📍\n"
+                f"発生時刻: {time_str}\n"
+                f"震源地: {place}\n"
+                f"最大震度: {scale_label}"
+            )
+            if send_line_message(message):
+                state["notified"][time_str]["location_sent"] = True
+                sent_count += 1
+
+    prune_old_entries(state, now)
+    save_state(state)
+
+    print(f"checked. sent={sent_count}")
 
 
 if __name__ == "__main__":
