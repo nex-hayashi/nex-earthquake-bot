@@ -1,0 +1,39 @@
+name: Earthquake Check
+
+on:
+  schedule:
+    # 5分おきに実行（UTC基準のため日本時間とは9時間ずれるが、cronの間隔指定には影響しない）
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+
+      - name: Pythonをセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 必要なライブラリをインストール
+        run: pip install -r requirements.txt
+
+      - name: 地震をチェックしてLINEへ通知
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_GROUP_ID: ${{ secrets.LINE_GROUP_ID }}
+        run: python check_earthquake.py
+
+      - name: 通知記録(state.json)をリポジトリに保存
+        run: |
+          git config user.name "earthquake-bot"
+          git config user.email "actions@github.com"
+          git add state.json
+          git diff --cached --quiet || git commit -m "update state.json [skip ci]"
+          git push
